@@ -83,7 +83,7 @@ describe('the native tables', () => {
     for (const name of SESSION_TYPES) expect(s).toContain(`"${name}": .`)
   })
   it('Health Connect knows every type it has a constant for', () => {
-    const s = src('../../android/app/src/main/java/ch/duartesantos/opengym/HealthConnectPlugin.java')
+    const s = src('../../android/app/src/main/java/ch/duartesantos/opengym/HealthWrite.java')
     for (const name of SESSION_TYPES.filter(n => !['jump_rope', 'mixed_cardio', 'other_workout'].includes(n))) {
       expect(s).toContain(`case "${name}": return`)
     }
@@ -198,8 +198,34 @@ describe('planSync', () => {
       deleted: { workouts: { a: 5, b: -6 }, bodyweight: { '2026-09-01': 7 }, routines: { r: 9 } },
       resetIds: { workouts: ['c'], bodyweight: ['2026-09-02|123', '2026-09-03|'] },
     })
-    expect([...ids].sort()).toEqual(['opengym-bw-2026-09-01', 'opengym-bw-2026-09-02', 'opengym-bw-2026-09-03', 'opengym-w-a', 'opengym-w-c'])
+    expect([...ids].sort()).toEqual(['opengym-bw-2026-09-01', 'opengym-bw-2026-09-01-*', 'opengym-bw-2026-09-02', 'opengym-bw-2026-09-02-*', 'opengym-bw-2026-09-03', 'opengym-bw-2026-09-03-*', 'opengym-w-a', 'opengym-w-c'])
     expect(goneIds(null).size).toBe(0)
+  })
+
+  // #859: each weigh-in of a day is its own record, at its own time.
+  describe('several weigh-ins a day', () => {
+    const S = {
+      unit: 'kg',
+      bodyweight: [
+        { d: '2026-09-17', w: 80, t: 3, ins: [{ id: '0', at: '07:10', w: 80, t: 1 }, { id: 'ab', at: '21:30', w: 81, t: 2 }, { id: 'hx', at: '12:00', w: 80.5, t: 3, src: 'health' }], gone: { cd: 3 } },
+        { d: '2026-09-18', w: 79, t: 1 },
+      ],
+      deleted: { bodyweight: { '2026-09-10': 9 } },
+    }
+    it('writes every typed weigh-in at its time, the old day keeping its id', () => {
+      const w = healthRecords(S, { nameOf: x => x }).weights
+      expect(w.map(r => r.id)).toEqual(['opengym-bw-2026-09-17', 'opengym-bw-2026-09-17-ab', 'opengym-bw-2026-09-18'])
+      expect(new Date(w[1].time).getHours()).toBe(21)
+      expect(new Date(w[1].time).getMinutes()).toBe(30)
+    })
+    it('takes out a removed weigh-in, and every weigh-in of a removed day', () => {
+      const gone = goneIds(S)
+      expect(gone.has('opengym-bw-2026-09-17-cd')).toBe(true)
+      const written = { 'opengym-bw-2026-09-17-cd': { k: 'weight', h: 'x' }, 'opengym-bw-2026-09-10-zz': { k: 'weight', h: 'y' }, 'opengym-bw-2026-09-11-zz': { k: 'weight', h: 'z' } }
+      const plan = planSync({ sessions: [], weights: [] }, written, gone)
+      expect(plan.remove.weights.sort()).toEqual(['opengym-bw-2026-09-10-zz', 'opengym-bw-2026-09-17-cd'])
+      expect(plan.written['opengym-bw-2026-09-11-zz']).toBeTruthy()
+    })
   })
   it('writes one record for two workouts that share an id', () => {
     const twice = { sessions: [...records().sessions, { ...records().sessions[0], title: 'Copy' }], weights: [] }
@@ -219,5 +245,36 @@ describe('writtenIds', () => {
   it('lists what this phone wrote, by type', () => {
     expect(writtenIds({ a: { k: 'session', h: '1' }, b: { k: 'weight', h: '2' }, c: { k: 'other' } }))
       .toEqual({ sessions: ['a'], weights: ['b'] })
+  })
+})
+
+// #881: Hevy history imported on the iPhone was written to Apple Health again, beside Hevy's own.
+describe('imported workouts and the health hub (#881)', async () => {
+  const { isImportedWorkout } = await import('./health-connect.js')
+  const { parseImport, mergeImport } = await import('./import-csv.js')
+  const opts = { nameOf: () => 'x' }
+  const mine = { id: 'mh2k3j4abcd', d: '2026-10-01', start: Date.UTC(2026, 9, 1, 8), end: Date.UTC(2026, 9, 1, 9), entries: [] }
+  it('a workout from another app\'s export is never written; one done here is', () => {
+    const imported = { id: 'iw3k2j1h0g', d: '2026-09-01', start: 1000, end: 4000000, entries: [] }
+    expect(isImportedWorkout(imported)).toBe(true)
+    expect(isImportedWorkout(mine)).toBe(false)
+    expect(healthRecords({ workouts: [imported, mine] }, opts).sessions.map(s => s.id)).toEqual(['opengym-w-' + mine.id])
+  })
+  it('what an import really brings carries the mark', () => {
+    const S = { workouts: [], customEx: [], exWeights: {}, bodyweight: [] }
+    const csv = 'Date,Workout Name,Duration,Exercise Name,Set Order,Weight,Reps,Distance,Seconds,Notes,Workout Notes,RPE\n2026-09-01 18:00:00,Push,1h,Bench Press (Barbell),1,60,8,0,0,,,'
+    const parsed = parseImport(csv, {})
+    expect(parsed.kind).toBe('workouts')
+    mergeImport(S, parsed)
+    expect(S.workouts.length).toBe(1)
+    expect(S.workouts.every(isImportedWorkout)).toBe(true)
+    expect(healthRecords(S, opts).sessions).toEqual([])
+  })
+  it('a copy written before is taken out, and only openGym\'s own', () => {
+    const imported = { id: 'iwabc', d: '2026-09-01', start: 1000, end: 4000000, entries: [] }
+    const S = { workouts: [imported, mine] }
+    const written = { 'opengym-w-iwabc': { k: 'session', h: 'x' }, ['opengym-w-' + mine.id]: { k: 'session', h: 'y' } }
+    const plan = planSync(healthRecords(S, opts), written, goneIds(S))
+    expect(plan.remove.sessions).toEqual(['opengym-w-iwabc'])
   })
 })
